@@ -96,7 +96,7 @@ c[3].metric("Perforación", barra(g["perforacion_pct"]))
 c[4].metric("Geología (muestreados)", barra(g["muestreados_pct"]))
 c[5].metric("Tronadura (con avance)", barra(g["tronadura_pct"]))
 
-tab0, tab1, tab2, tab3, tab4, tab5 = st.tabs(["🧪 Brecha de muestreo", "📋 Resumen por plano", "🗺 Mapa", "⚠ Alertas", "📈 Actividad", "ℹ Cómo se calcula"])
+tab0, tabT, tab1, tab2, tab3, tab4, tab5 = st.tabs(["🧪 Brecha de muestreo", "🕗 Turnos y grupos", "📋 Resumen por plano", "🗺 Mapa", "⚠ Alertas", "📈 Actividad", "ℹ Cómo se calcula"])
 
 with tab0:
     rb = D.resumen_brecha(t)
@@ -114,6 +114,28 @@ with tab0:
         st.dataframe(br, hide_index=True, use_container_width=True)
         descarga(br, "pendientes_muestreo.csv")
     st.caption("Pendiente = Perforación lo marcó con avance y Geología aún no lo resuelve.")
+
+with tabT:
+    st.subheader("Cierre de cada turno")
+    st.caption("Al terminar cada turno (día 08:00-20:00, noche 20:00-08:00): pozos que perforó Perforación, pozos que resolvió Geología y pendientes de muestreo.")
+    bc = D.brecha_cierre_turno(t)
+    if bc.empty:
+        st.info("Aún no hay historial de marcas. Aparece desde que la app v5 empiece a registrar.")
+    else:
+        v = bc.rename(columns={"fecha_turno": "Fecha", "turno": "Turno", "grupo_programado": "Grupo programado", "perforados_turno": "Perforados en el turno", "resueltos_turno": "Resueltos por Geología", "pendientes_cierre": "Pendientes al cierre", "turno_abierto": "Turno abierto"})
+        st.dataframe(v, hide_index=True, use_container_width=True)
+        st.bar_chart(bc.assign(turno_id=bc["fecha_turno"] + " " + bc["turno"]).set_index("turno_id")[["pendientes_cierre"]].iloc[::-1])
+        descarga(v, "cierre_turnos.csv")
+    st.subheader("Muestreo por turno y grupo")
+    mt = D.muestreo_por_turno(t)
+    if mt.empty:
+        st.info("Todavía no hay muestreos con grupo registrado.")
+    else:
+        mv = mt.rename(columns={"fecha_turno": "Fecha", "turno": "Turno", "grupo": "Grupo", "pozos": "Pozos resueltos", "grupo_programado": "Grupo programado", "coincide": "Coincide con el programa"})
+        st.dataframe(mv, hide_index=True, use_container_width=True)
+        por_grupo = mt.groupby("grupo", dropna=False)["pozos"].sum().rename("Pozos resueltos").reset_index().rename(columns={"grupo": "Grupo"})
+        st.bar_chart(por_grupo.set_index("Grupo"))
+        st.caption("Cuenta el primer momento en que cada pozo quedó resuelto; repintar un pozo no lo cuenta de nuevo. 'Grupo' vacío = marca hecha sin grupo (app anterior a v5).")
 
 with tab1:
     v = kp.rename(columns={

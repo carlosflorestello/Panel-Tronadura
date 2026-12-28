@@ -48,7 +48,14 @@ class Cliente:
         return r
 
     def bajar_todo(self) -> dict:
-        return self.rpc("bajar_todo", p_token=self.token)
+        raw = self.rpc("bajar_todo", p_token=self.token)
+        # historial y calendario de turnos: si la base aún no tiene el parche de turnos, se omiten
+        try:
+            raw["historial"] = self.rpc("bajar_historial", p_token=self.token, p_dias=400)
+            raw["programa"] = self.rpc("bajar_programa", p_token=self.token)
+        except RuntimeError:
+            raw["historial"], raw["programa"] = [], []
+        return raw
 
 
 # ---------------------------------------------------------------- Tablas
@@ -80,7 +87,15 @@ def tablas(raw: dict) -> dict[str, pd.DataFrame]:
     base = (es[es["activo"] == True].sort_values(["area", "orden", "estado_id"]).groupby("area").first()["estado_id"]
             if len(es) else pd.Series(dtype="int64"))
     ma["avance"] = ma["estado_id"].notna() & ~ma.apply(lambda r: base.get(r["area"]) == r["estado_id"], axis=1)
-    return {"planos": pl, "pozos": po, "estados": es, "marcas": ma, "base": base.to_frame("estado_id")}
+    hi = pd.DataFrame(raw.get("historial", []), columns=["p", "w", "a", "s", "t", "g", "tu", "ft"]).rename(
+        columns={"p": "plano", "w": "pozo", "a": "area", "s": "estado_id", "t": "ms", "g": "grupo", "tu": "turno", "ft": "fecha_turno"})
+    hi["estado_id"] = pd.to_numeric(hi["estado_id"], errors="coerce")
+    hi["cuando"] = pd.to_datetime(hi["ms"], unit="ms", utc=True).dt.tz_convert(TZ)
+    hi = hi.merge(es[["estado_id", "estado"]], on="estado_id", how="left")
+    hi["avance"] = hi["estado_id"].notna() & ~hi.apply(lambda r: base.get(r["area"]) == r["estado_id"], axis=1)
+    pr = pd.DataFrame(raw.get("programa", []), columns=["f", "tu", "g"]).rename(
+        columns={"f": "fecha_turno", "tu": "turno", "g": "grupo_programado"})
+    return {"planos": pl, "pozos": po, "estados": es, "marcas": ma, "historial": hi, "programa": pr, "base": base.to_frame("estado_id")}
 
 
 # ---------------------------------------------------------------- KPIs
@@ -201,3 +216,74 @@ def resumen_brecha(t: dict) -> pd.DataFrame:
                       "con_geologia_resuelta": perf - pend, "pendientes": pend,
                       "pendientes_pct": round(100 * pend / perf, 1) if perf else 0.0})
     return pd.DataFrame(filas)
+
+
+# ---------------------------------------------------------------- Turnos (7x7, día 08-20 / noche 20-08)
+def turno_de(cuando: pd.Series) -> pd.DataFrame:
+    """Turno y fecha de turno según la hora de Chile (la noche cuenta en la fecha en que partió)."""
+    c = cuando.dt.tz_convert(TZ)
+    h = c.dt.hour
+    turno = pd.Series(["noche"] * len(c), index=c.index)
+    turno[(h >= 8) & (h < 20)] = "dia"
+    fecha = c.dt.normalize().dt.tz_localize(None)
+    fecha = fecha.where(h >= 8, fecha - pd.Timedelta(days=1))
+    return pd.DataFrame({"turno": turno, "fecha_turno": fecha.dt.date.astype(str)})
+
+
+def _primer_avance(t: dict, area: str) -> pd.DataFrame:
+    """Para cada pozo, la primera vez que el área lo marcó con avance (con grupo y turno derivados)."""
+    h = t["historial"]
+    h = h[(h["area"] == area) & h["avance"]].sort_values("ms").drop_duplicates(["plano", "pozo"], keep="first").copy()
+    if h.empty:
+        return h.assign(turno=[], fecha_turno=[])
+    tf = turno_de(h["cuando"])
+    h["turno"], h["fecha_turno"] = tf["turno"].values, tf["fecha_turno"].values
+    return h
+
+
+def muestreo_por_turno(t: dict) -> pd.DataFrame:
+    """Pozos resueltos por Geología en cada turno, por grupo, contra el grupo programado."""
+    g = _primer_avance(t, "geologia")
+    if g.empty:
+        return pd.DataFrame(columns=["fecha_turno", "turno", "grupo", "pozos", "grupo_programado", "coincide"])
+    g["grupo"] = g["grupo"].astype("Int64")
+    r = g.groupby(["fecha_turno", "turno", "grupo"], dropna=False).size().rename("pozos").reset_index()
+    r = r.merge(t["programa"], on=["fecha_turno", "turno"], how="left")
+    r["coincide"] = r.apply(lambda x: (int(x["grupo"]) == int(x["grupo_programado"])) if (pd.notna(x["grupo_programado"]) and pd.notna(x["grupo"])) else None, axis=1)
+    return r.sort_values(["fecha_turno", "turno"], ascending=[False, True]).reset_index(drop=True)
+
+
+def brecha_cierre_turno(t: dict, hasta: pd.Timestamp | None = None) -> pd.DataFrame:
+    """Al cierre de cada turno: cuántos pozos perforó Perforación, cuántos resolvió Geología y cuántos
+    quedaron pendientes (perforados sin geología resuelta). Usa la primera marca con avance de cada pozo."""
+    pf = _primer_avance(t, "perforacion")
+    ge = _primer_avance(t, "geologia")
+    if pf.empty and ge.empty:
+        return pd.DataFrame(columns=["fecha_turno", "turno", "grupo_programado", "perforados_turno", "resueltos_turno", "pendientes_cierre"])
+    ahora = hasta or pd.Timestamp.now(tz=TZ)
+    t0 = min(x["cuando"].min() for x in (pf, ge) if not x.empty)
+    tf = turno_de(pd.Series([t0]))
+    d = pd.Timestamp(tf["fecha_turno"].iloc[0]).tz_localize(TZ)
+    filas = []
+    primero = ["dia"] if tf["turno"].iloc[0] == "dia" else ["noche"]
+    cur_fecha, cur_turno = d, primero[0]
+    while True:
+        ini = cur_fecha + pd.Timedelta(hours=8 if cur_turno == "dia" else 20)
+        fin = cur_fecha + pd.Timedelta(hours=20 if cur_turno == "dia" else 32)
+        if ini > ahora:
+            break
+        corte = min(fin, ahora)
+        p_acum = pf[pf["cuando"] <= corte]
+        g_acum = ge[ge["cuando"] <= corte]
+        pozos_g = set(zip(g_acum["plano"], g_acum["pozo"]))
+        pend = sum(1 for k in zip(p_acum["plano"], p_acum["pozo"]) if k not in pozos_g)
+        en_t = lambda df: int(((df["cuando"] > ini) & (df["cuando"] <= corte)).sum()) if len(df) else 0
+        filas.append({"fecha_turno": str(cur_fecha.date()), "turno": cur_turno,
+                      "perforados_turno": en_t(pf), "resueltos_turno": en_t(ge), "pendientes_cierre": pend,
+                      "turno_abierto": bool(fin > ahora)})
+        if cur_turno == "dia":
+            cur_turno = "noche"
+        else:
+            cur_turno, cur_fecha = "dia", cur_fecha + pd.Timedelta(days=1)
+    r = pd.DataFrame(filas).merge(t["programa"], on=["fecha_turno", "turno"], how="left")
+    return r.sort_values(["fecha_turno", "turno"], ascending=[False, True]).reset_index(drop=True)
